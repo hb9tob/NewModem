@@ -676,6 +676,13 @@ body.compressing-lock {
   pointer-events: none;
   cursor: progress;
 }
+/* The encoders no longer block the main thread, so closing the window
+   during a compression opens the journal dialog right away: it must stay
+   clickable under the lock. */
+body.compressing-lock .journal-modal {
+  pointer-events: auto;
+  cursor: auto;
+}
 .tx-preview-overlay {
   position: absolute;
   bottom: 8px;

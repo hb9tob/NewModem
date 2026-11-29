@@ -385,6 +385,15 @@ lecture TX, perte après sa fin), enregistrements malformés. Commits `bb8c444`
    du lancement sont dans l'en-tête ; ex. scrambler, mode RX).
 3. M1 : AVIF sur le thread principal (GUI figée 57,7 s en vitesse 1) →
    commandes `compress_image` / `compress_file_zstd` asynchrones.
+   **2026-11-29, branche `feat/async-compress`** : les deux commandes sont
+   `async` et encodent dans `spawn_blocking`. Garde ajoutée : une génération
+   de la source TX (incrémentée par `set_tx_source*`, `clear_tx_source`,
+   `tx_resume`) empêche un encodage dont la source a changé de publier son
+   résultat comme charge TX. Le dialogue du journal reste cliquable sous le
+   verrou de clics de la compression (on peut désormais fermer pendant un
+   encodage). `cargo check` propre ; **non testé dans la GUI** (le banc
+   headless du lot 3 a disparu avec le scratchpad) : à vérifier avec AVIF
+   vitesse 1 et la sonde du thread principal dans le journal.
 4. C4 (`setup-nginx.sh` 60m vs 200 Mio annoncés), C5 (`settings::load` remet
    l'URL par défaut quand elle est vide).
 5. Plan d'acquisition : cause ⑨ (`ScDetector` en O(W) par échantillon, 62–72 %
