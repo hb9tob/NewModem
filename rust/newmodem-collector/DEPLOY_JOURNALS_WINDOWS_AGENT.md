@@ -104,9 +104,10 @@ ssh <vps> "grep -n client_max_body_size /etc/nginx/sites-available/newmodem-coll
   `--reports-dir`), déjà couvert par `ReadWritePaths=/var/lib/newmodem-collector`.
   Si `ReadWritePaths` ou `--reports-dir` pointent ailleurs : s'arrêter et
   demander.
-- `client_max_body_size` doit être **≥ 22m** (60m posé par `setup-nginx.sh`
-  ou 220m par la doc : les deux conviennent). Plus petit : s'arrêter et
-  demander. Ne pas modifier nginx sans accord.
+- `client_max_body_size` must be **≥ 22m** (220m in the doc and in
+  `setup-nginx.sh` since 2026-11-29; 60m on an install made by an older
+  `setup-nginx.sh`: fine for journals). Smaller: stop and ask. Do not change
+  nginx without approval.
 
 ## 6. Redémarrer
 

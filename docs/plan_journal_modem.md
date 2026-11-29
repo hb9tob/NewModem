@@ -383,6 +383,13 @@ lecture TX, perte après sa fin), enregistrements malformés. Commits `bb8c444`
    waiting »).
 2. Journaliser les **changements de réglages en cours de session** (seuls ceux
    du lancement sont dans l'en-tête ; ex. scrambler, mode RX).
+   **2026-11-29, branch `feat/journal-settings`**: `save_settings` records a
+   `settings` event with `{key: {from, to}}` for the same keys as the header
+   (one list, `journal_settings`). Scrambler applies at once, RX settings at
+   the next RX start, TX settings at the next encode or TX. The analyzer
+   prints a `== settings` section (launch values, then each change). 2 unit
+   tests; analyzer tried on a real journal with injected records, including
+   a malformed one. Not yet seen from a real GUI save.
 3. M1 : AVIF sur le thread principal (GUI figée 57,7 s en vitesse 1) →
    commandes `compress_image` / `compress_file_zstd` asynchrones.
    **2026-11-29, branch `feat/async-compress`**: both commands are `async`
@@ -400,6 +407,13 @@ lecture TX, perte après sa fin), enregistrements malformés. Commits `bb8c444`
    2026-11-30): speed 1, closing the window during an encode, RX running.
 4. C4 (`setup-nginx.sh` 60m vs 200 Mio annoncés), C5 (`settings::load` remet
    l'URL par défaut quand elle est vide).
+   **2026-11-29, branch `feat/journal-settings`**: C4 fixed (`setup-nginx.sh`
+   sets 220m, like DEPLOY_DEBIAN13.md; an existing nginx is not touched).
+   C5 fixed: the empty-URL migration runs once per settings file
+   (`collector_url_migrated`), then an empty URL is kept; `save` always
+   stamps the flag. Side effect: a file emptied before this fix gets the
+   default URL once. `collector_disabled` now reads the loaded settings and
+   the lot 5 raw-file workaround is gone. 4 unit tests.
 5. Plan d'acquisition : cause ⑨ (`ScDetector` en O(W) par échantillon, 62–72 %
    du CPU turbo) ; remédiation 8 (`history` turbo jusqu'à 116 s vu en réel) ;
    validation du lot 1 sur S5, S6_trunc300, S9.
