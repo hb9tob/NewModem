@@ -1,10 +1,10 @@
 # NewModem
 
-> ℹ️ La dernière version publiée est la **0.23.0**. La branche `main` peut
+> ℹ️ La dernière version publiée est la **0.24.0**. La branche `main` peut
 > contenir des changements non publiés : pour un usage en station, préférez la
 > dernière [Release](https://github.com/hb9tob/NewModem/releases/latest).
 >
-> ℹ️ The latest published version is **0.23.0**. The `main` branch may carry
+> ℹ️ The latest published version is **0.24.0**. The `main` branch may carry
 > unreleased changes: for on-air use, prefer the latest
 > [Release](https://github.com/hb9tob/NewModem/releases/latest).
 

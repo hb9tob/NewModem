@@ -140,6 +140,11 @@ struct AppState {
     /// can miss a path that bypasses the disabled-button state ; this
     /// is the backstop.
     tx_compressing: Mutex<()>,
+    /// Bumped, under the `tx_source` lock, each time the TX source is
+    /// replaced or cleared. The encoders run off the main thread, so the
+    /// source can change while they work: an encode whose source is no
+    /// longer current must not publish its result as the TX payload.
+    tx_source_gen: std::sync::atomic::AtomicU64,
     tx_handle: Mutex<Option<TxHandle>>,
     ptt: SharedPtt,
     sounder_capture: Mutex<Option<SounderCapture>>,
@@ -1530,8 +1535,14 @@ fn tx_resume(
     let byte_len = bytes.len() as u64;
     // Point the TX pipeline at the archived bytes (no recompression — that
     // could perturb the AVIF and change the session_id).
-    *state.tx_payload_path.lock().map_err(|e| e.to_string())? = Some(payload.clone());
-    *state.tx_source.lock().map_err(|e| e.to_string())? = Some(bytes);
+    // The generation bump keeps an encode still running in the background
+    // from replacing the resumed payload when it finishes.
+    {
+        let mut source = state.tx_source.lock().map_err(|e| e.to_string())?;
+        *source = Some(bytes);
+        state.bump_tx_source_gen();
+        *state.tx_payload_path.lock().map_err(|e| e.to_string())? = Some(payload.clone());
+    }
 
     let mime_type = v.get("mime_type").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
     let is_image = mime_type == modem_framing::app_header::mime::IMAGE_AVIF
@@ -1803,6 +1814,7 @@ fn set_tx_source(bytes: Vec<u8>, state: State<'_, AppState>) -> Result<usize, St
     let len = bytes.len();
     let mut slot = state.tx_source.lock().map_err(|e| e.to_string())?;
     *slot = Some(bytes);
+    state.bump_tx_source_gen();
     Ok(len)
 }
 
@@ -1819,6 +1831,7 @@ fn set_tx_source_from_path(
     let len = bytes.len();
     let mut slot = state.tx_source.lock().map_err(|e| e.to_string())?;
     *slot = Some(bytes);
+    state.bump_tx_source_gen();
     Ok(len)
 }
 
@@ -1826,17 +1839,61 @@ fn set_tx_source_from_path(
 fn clear_tx_source(state: State<'_, AppState>) -> Result<(), String> {
     let mut slot = state.tx_source.lock().map_err(|e| e.to_string())?;
     *slot = None;
+    state.bump_tx_source_gen();
     if let Ok(mut p) = state.tx_payload_path.lock() {
         *p = None;
     }
     Ok(())
 }
 
+impl AppState {
+    fn bump_tx_source_gen(&self) {
+        self.tx_source_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The TX source and its generation, read together under the lock.
+    fn tx_source_snapshot(&self) -> Result<(Vec<u8>, u64), String> {
+        let slot = self.tx_source.lock().map_err(|e| e.to_string())?;
+        let source = slot.clone().ok_or_else(|| "no tx source loaded".to_string())?;
+        let gen = self.tx_source_gen.load(std::sync::atomic::Ordering::SeqCst);
+        Ok((source, gen))
+    }
+
+    /// Publish `path` as the TX payload, unless the source it was encoded
+    /// from has been replaced or cleared in the meantime. The check is done
+    /// under the `tx_source` lock so it cannot race a source change.
+    fn publish_tx_payload(&self, path: PathBuf, gen: u64) -> Result<(), String> {
+        let _source = self.tx_source.lock().map_err(|e| e.to_string())?;
+        if self.tx_source_gen.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return Err("source changée pendant la compression".to_string());
+        }
+        if let Ok(mut p) = self.tx_payload_path.lock() {
+            *p = Some(path);
+        }
+        Ok(())
+    }
+}
+
+/// Run a TX encoder off the Tauri main thread. A synchronous command runs
+/// on the main thread, so a slow AVIF encode (about a minute at speed 1)
+/// froze the window, the close request and every other command.
+async fn run_encoder<T, F>(app: AppHandle, encode: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || encode(&app.state::<AppState>()))
+        .await
+        .map_err(|e| format!("compression interrompue : {e}"))?
+}
+
 #[tauri::command]
-fn compress_image(
-    opts: CompressOpts,
-    state: State<'_, AppState>,
-) -> Result<CompressResult, String> {
+async fn compress_image(opts: CompressOpts, app: AppHandle) -> Result<CompressResult, String> {
+    run_encoder(app, move |state| compress_image_blocking(opts, state)).await
+}
+
+fn compress_image_blocking(opts: CompressOpts, state: &AppState) -> Result<CompressResult, String> {
     // Backstop re-entrance guard. JS already gates the button on
     // `txState.compressing`, but a second click that races past the
     // disabled-button state (re-click on Recalculer while a long
@@ -1849,10 +1906,7 @@ fn compress_image(
         .tx_compressing
         .try_lock()
         .map_err(|_| "compression déjà en cours".to_string())?;
-    let source = {
-        let slot = state.tx_source.lock().map_err(|e| e.to_string())?;
-        slot.clone().ok_or_else(|| "no tx source loaded".to_string())?
-    };
+    let (source, gen) = state.tx_source_snapshot()?;
     // Move the cloned source into compress_avif so it can drop the
     // compressed JPEG/PNG bytes once `image::load_from_memory` has
     // produced the decoded pixel buffer — keeps the resident set
@@ -1893,12 +1947,9 @@ fn compress_image(
         avif_path.display()
     );
     let preview_path = avif_path.clone();
-    if let Ok(mut p) = state.tx_payload_path.lock() {
-        // tx_payload_path always points at the AVIF — that's what
-        // tx_start reads to drive the modem CLI. Preview path is
-        // separate.
-        *p = Some(avif_path.clone());
-    }
+    // tx_payload_path always points at the AVIF — that's what tx_start
+    // reads to drive the modem CLI. Preview path is separate.
+    state.publish_tx_payload(avif_path, gen)?;
     // Capture the scalars we need to return BEFORE dropping the rest of
     // CompressedImage — its avif_bytes / png_bytes are large transient
     // buffers we want gone before malloc_trim.
@@ -1943,7 +1994,11 @@ struct CompressFileResult {
 /// at max level and write the result to `tx_preview.zst`. For non-image
 /// files (text, archives, etc.) that require lossless transmission.
 #[tauri::command]
-fn compress_file_zstd(state: State<'_, AppState>) -> Result<CompressFileResult, String> {
+async fn compress_file_zstd(app: AppHandle) -> Result<CompressFileResult, String> {
+    run_encoder(app, compress_file_zstd_blocking).await
+}
+
+fn compress_file_zstd_blocking(state: &AppState) -> Result<CompressFileResult, String> {
     // Same re-entrance guard as `compress_image` — zstd is faster than
     // ravif but a concurrent invocation would still double the working
     // set on a large file source, and we want a single TX-encoding
@@ -1952,10 +2007,7 @@ fn compress_file_zstd(state: State<'_, AppState>) -> Result<CompressFileResult, 
         .tx_compressing
         .try_lock()
         .map_err(|_| "compression déjà en cours".to_string())?;
-    let source = {
-        let slot = state.tx_source.lock().map_err(|e| e.to_string())?;
-        slot.clone().ok_or_else(|| "no tx source loaded".to_string())?
-    };
+    let (source, gen) = state.tx_source_snapshot()?;
     let mut about = serde_json::Map::new();
     about.insert("bytes_in".into(), source.len().into());
     let mut op = state.journal.start_op("zstd", about);
@@ -1967,10 +2019,8 @@ fn compress_file_zstd(state: State<'_, AppState>) -> Result<CompressFileResult, 
     let path = dir.join("tx_preview.zst");
     std::fs::write(&path, &result.zst_bytes).map_err(|e| format!("write: {e}"))?;
     op.stage("write");
+    state.publish_tx_payload(path.clone(), gen)?;
     op.succeed();
-    if let Ok(mut p) = state.tx_payload_path.lock() {
-        *p = Some(path.clone());
-    }
     Ok(CompressFileResult {
         preview_path: path.to_string_lossy().into_owned(),
         source_len: result.source_len,
@@ -2648,6 +2698,7 @@ fn main() {
                 tx_source: Arc::new(Mutex::new(None)),
                 tx_payload_path: Arc::new(Mutex::new(None)),
                 tx_compressing: Mutex::new(()),
+                tx_source_gen: std::sync::atomic::AtomicU64::new(0),
                 tx_handle: Mutex::new(None),
                 ptt,
                 sounder_capture: Mutex::new(None),
