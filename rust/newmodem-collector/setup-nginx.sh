@@ -66,9 +66,10 @@ server {
     listen [::]:80;
     server_name $DOMAIN;
 
-    # Coherent with --max-upload-mb=50 on the collector side (slack for the
-    # multipart envelope overhead).
-    client_max_body_size 60m;
+    # Coherent with --max-upload-mb 200 in the service of DEPLOY_DEBIAN13.md
+    # (slack for the multipart envelope overhead). Must be >= that value or
+    # nginx answers 413 before the request reaches the collector.
+    client_max_body_size 220m;
 
     # ACME http-01 challenge directory used by certbot
     location /.well-known/acme-challenge/ {

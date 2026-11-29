@@ -39,25 +39,7 @@ pub fn open(app: &AppHandle, cfg: &Settings) -> Journal {
     about.insert("version".into(), app.package_info().version.to_string().into());
     about.insert("commit".into(), env!("NEWMODEM_COMMIT").into());
     about.insert("debug_build".into(), cfg!(debug_assertions).into());
-    about.insert(
-        "settings".into(),
-        serde_json::json!({
-            "rx_turbo": cfg.rx_turbo,
-            "legacy_grid": cfg.rx_allow_legacy_grid,
-            "deemphasis": cfg.rx_deemphasis_enabled,
-            "force_mode": cfg.rx_force_mode,
-            "full_duplex": cfg.full_duplex_enabled,
-            "scrambler": cfg.scrambler_enabled,
-            "audio_backend": sanitize::text(&cfg.audio_backend),
-            "tx_mode": sanitize::text(&cfg.tx_mode),
-            "tx_repair_pct": cfg.tx_repair_pct,
-            "tx_speed": cfg.tx_speed,
-            "tx_quality": cfg.tx_quality,
-            "tx_att_db": cfg.tx_attenuation_db,
-            "tx_preemphasis": cfg.tx_preemphasis_enabled,
-            "tx_save_wav": cfg.tx_save_wav,
-        }),
-    );
+    about.insert("settings".into(), Value::Object(journal_settings(cfg)));
     let journal = match Journal::open(&root(), about, Limits::default()) {
         Ok(journal) => journal,
         Err(e) => {
@@ -68,6 +50,54 @@ pub fn open(app: &AppHandle, cfg: &Settings) -> Journal {
     let _ = CURRENT.set(journal.clone());
     spawn_main_thread_probe(app.clone(), journal.clone());
     journal
+}
+
+/// The settings that shape what the modem does: the header gives them at
+/// launch, `settings` records give later changes.
+fn journal_settings(cfg: &Settings) -> Map<String, Value> {
+    let Value::Object(map) = serde_json::json!({
+        "rx_turbo": cfg.rx_turbo,
+        "legacy_grid": cfg.rx_allow_legacy_grid,
+        "deemphasis": cfg.rx_deemphasis_enabled,
+        "force_mode": cfg.rx_force_mode,
+        "full_duplex": cfg.full_duplex_enabled,
+        "scrambler": cfg.scrambler_enabled,
+        "audio_backend": sanitize::text(&cfg.audio_backend),
+        "tx_mode": sanitize::text(&cfg.tx_mode),
+        "tx_repair_pct": cfg.tx_repair_pct,
+        "tx_speed": cfg.tx_speed,
+        "tx_quality": cfg.tx_quality,
+        "tx_att_db": cfg.tx_attenuation_db,
+        "tx_preemphasis": cfg.tx_preemphasis_enabled,
+        "tx_save_wav": cfg.tx_save_wav,
+    }) else {
+        unreachable!("a JSON object literal")
+    };
+    map
+}
+
+/// Record the journal settings that a save changed, as `{key: {from, to}}`.
+/// The scrambler applies at once; the RX settings apply when RX next starts
+/// (its `rx_source` record), the TX settings at the next encode or TX.
+pub fn record_settings_change(journal: &Journal, before: &Settings, after: &Settings) {
+    let changed = settings_diff(&journal_settings(before), &journal_settings(after));
+    if changed.is_empty() {
+        return;
+    }
+    let mut f = Map::new();
+    f.insert("changed".into(), Value::Object(changed));
+    journal.record("settings", None, f);
+}
+
+fn settings_diff(before: &Map<String, Value>, after: &Map<String, Value>) -> Map<String, Value> {
+    let mut changed = Map::new();
+    for (key, to) in after {
+        let from = before.get(key).cloned().unwrap_or(Value::Null);
+        if &from != to {
+            changed.insert(key.clone(), serde_json::json!({ "from": from, "to": to }));
+        }
+    }
+    changed
 }
 
 /// `soundcard` or the SDR backend id, never the device.
@@ -126,5 +156,32 @@ fn spawn_main_thread_probe(app: AppHandle, journal: Journal) {
         });
     if let Err(e) = spawned {
         eprintln!("[journal] no main-thread probe: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_diff_keeps_only_changed_keys() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.scrambler_enabled = !before.scrambler_enabled;
+        after.tx_attenuation_db = before.tx_attenuation_db + 3.0;
+        after.callsign = "HB9XXX".into(); // not a journal setting
+        let changed = settings_diff(&journal_settings(&before), &journal_settings(&after));
+        assert_eq!(changed.len(), 2, "{changed:?}");
+        assert_eq!(changed["scrambler"]["from"], Value::from(before.scrambler_enabled));
+        assert_eq!(changed["scrambler"]["to"], Value::from(after.scrambler_enabled));
+        assert_eq!(changed["tx_att_db"]["to"], Value::from(after.tx_attenuation_db));
+    }
+
+    #[test]
+    fn settings_diff_is_empty_when_nothing_journaled_changed() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.callsign = "HB9XXX".into();
+        assert!(settings_diff(&journal_settings(&before), &journal_settings(&after)).is_empty());
     }
 }

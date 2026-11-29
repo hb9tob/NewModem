@@ -143,6 +143,26 @@ def print_header(records, bad):
         print(f"  ! {num(closes[-1], 'lost_records'):.0f} records lost (disk too slow)")
 
 
+def print_settings(records):
+    """Launch settings from the header, then every change saved later on."""
+    header = next((r for r in records if r["kind"] == "header"), {})
+    launch = header.get("settings") if isinstance(header.get("settings"), dict) else {}
+    print("== settings")
+    print("  launch   " + safe(", ".join(f"{k}={launch[k]}" for k in sorted(launch)), 400))
+    changes = [r for r in records if r["kind"] == "settings"]
+    if not changes:
+        print("  no change during the session")
+        return
+    for r in changes:
+        changed = r.get("changed") if isinstance(r.get("changed"), dict) else {}
+        parts = []
+        for key in sorted(changed):
+            value = changed[key] if isinstance(changed[key], dict) else {}
+            parts.append(f"{key} {value.get('from')} -> {value.get('to')}")
+        if parts:
+            print(f"  {clock(r)} " + safe(", ".join(parts), 400))
+
+
 def print_runs(records):
     runs = collections.OrderedDict()
     for r in records:
@@ -509,6 +529,7 @@ def main():
         if len(loaded) > 1:
             print(f"######## {safe(path, 200)}")
         print_header(records, bad)
+        print_settings(records)
         print_runs(records)
         print_waiting(records)
         print_bursts(records, tx, ref_sigma2)

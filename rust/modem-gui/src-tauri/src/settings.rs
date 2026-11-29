@@ -131,6 +131,13 @@ pub struct Settings {
     /// setting the field empty disables submission for that session.
     #[serde(default = "default_collector_url")]
     pub collector_url: String,
+    /// Set once the empty-URL migration of [`load`] has run on this file.
+    /// From then on an empty `collector_url` is the operator's choice (no
+    /// submission) and is kept. Field-level default: absent from a file
+    /// written before the flag existed reads as `false`, not as the struct
+    /// default.
+    #[serde(default)]
+    pub collector_url_migrated: bool,
     /// Offer to send the modem journal when leaving after some activity.
     /// "Ne plus demander" in that dialog clears it, Paramètres restores it.
     /// A session that crashed is offered whatever this says.
@@ -452,6 +459,7 @@ impl Default for Settings {
             audio_backend: default_audio_backend(),
             audio_sound_server_fallback: false,
             collector_url: default_collector_url(),
+            collector_url_migrated: true,
             journal_prompt_on_exit: true,
             tx_quality: default_tx_quality(),
             tx_repair_pct: default_tx_repair_pct(),
@@ -520,32 +528,89 @@ pub fn load() -> Settings {
         s.settings_schema_version = SETTINGS_SCHEMA_VERSION;
         let _ = save(&s);
     }
-    // Soft migration: very old installs left the field empty (no
-    // default = empty string in serde), which disabled submission.
-    // Re-stamp with the shared default so existing users get the
-    // collector wired without touching Paramètres.
-    if s.collector_url.trim().is_empty() {
-        s.collector_url = default_collector_url();
+    if migrate_collector_url(&mut s) {
+        let _ = save(&s);
     }
     s
 }
 
-/// True when the operator saved an empty collector URL, documented in
-/// Paramètres as "no submission". [`load`] hides this by putting the default
-/// back, so read the file as saved.
+/// One-time soft migration: very old installs left the field empty (no
+/// default = empty string in serde), which disabled submission. Re-stamp
+/// those with the shared default, once per file; afterwards an empty URL
+/// is kept, as Paramètres documents it ("empty = no submission").
+/// Returns true when the settings changed and must be saved.
+fn migrate_collector_url(s: &mut Settings) -> bool {
+    if s.collector_url_migrated {
+        return false;
+    }
+    if s.collector_url.trim().is_empty() {
+        s.collector_url = default_collector_url();
+    }
+    s.collector_url_migrated = true;
+    true
+}
+
+/// True when the operator chose an empty collector URL, documented in
+/// Paramètres as "no submission".
 pub fn collector_disabled() -> bool {
-    std::fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("collector_url")?.as_str().map(|url| url.trim().is_empty()))
-        .unwrap_or(false)
+    load().collector_url.trim().is_empty()
 }
 
 pub fn save(s: &Settings) -> Result<(), String> {
+    // Whatever wrote these settings (Paramètres, a GUI whose JS fallback
+    // object lacks the flag, the exit dialog) already went through `load`:
+    // an empty URL in them is a choice, so never let a save re-arm the
+    // migration.
+    let mut s = s.clone();
+    s.collector_url_migrated = true;
+    let s = &s;
     let path = settings_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
     std::fs::write(&path, json).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: &str) -> Settings {
+        serde_json::from_str(json).expect("settings JSON")
+    }
+
+    #[test]
+    fn old_empty_collector_url_gets_the_default_once() {
+        let mut s = parse(r#"{"collector_url": ""}"#);
+        assert!(!s.collector_url_migrated);
+        assert!(migrate_collector_url(&mut s));
+        assert_eq!(s.collector_url, DEFAULT_COLLECTOR_URL);
+        assert!(s.collector_url_migrated);
+    }
+
+    #[test]
+    fn empty_collector_url_is_kept_after_the_migration() {
+        let mut s = parse(r#"{"collector_url": "", "collector_url_migrated": true}"#);
+        assert!(!migrate_collector_url(&mut s));
+        assert_eq!(s.collector_url, "");
+    }
+
+    #[test]
+    fn custom_collector_url_survives_the_migration() {
+        let mut s = parse(r#"{"collector_url": "https://example.org"}"#);
+        assert!(migrate_collector_url(&mut s));
+        assert_eq!(s.collector_url, "https://example.org");
+    }
+
+    #[test]
+    fn fresh_settings_need_no_migration() {
+        let mut s = Settings::default();
+        assert!(!migrate_collector_url(&mut s));
+        assert_eq!(s.collector_url, DEFAULT_COLLECTOR_URL);
+        let mut missing = parse("{}");
+        assert_eq!(missing.collector_url, DEFAULT_COLLECTOR_URL);
+        assert!(migrate_collector_url(&mut missing));
+        assert_eq!(missing.collector_url, DEFAULT_COLLECTOR_URL);
+    }
 }

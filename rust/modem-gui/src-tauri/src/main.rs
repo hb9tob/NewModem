@@ -410,6 +410,7 @@ fn save_settings(
     // skip the refresh, the disk file must be up to date.
     let previous = settings::load();
     settings::save(&settings)?;
+    modem_journal::record_settings_change(&state.journal, &previous, &settings);
     // Push the scrambler toggle to the modem-core global so it takes effect
     // immediately for both TX (scramble) and RX (descramble).
     modem_core::scrambler::set_enabled(settings.scrambler_enabled);

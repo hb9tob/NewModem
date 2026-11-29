@@ -270,7 +270,7 @@ fn info(dir: &std::path::Path) -> Option<JournalInfo> {
         bytes: store::session_bytes(dir),
         callsign_ok: collector_client::checked_callsign(&callsign).is_ok(),
         callsign,
-        collector: if settings::collector_disabled() { String::new() } else { cfg.collector_url },
+        collector: cfg.collector_url,
     })
 }
 
@@ -423,10 +423,6 @@ pub async fn journal_preview(id: String) -> Result<JournalPreview, String> {
 pub async fn journal_set_prompt(enabled: bool) -> Result<(), String> {
     let mut cfg = settings::load();
     cfg.journal_prompt_on_exit = enabled;
-    // `load` fills an empty URL in; keep the collector disabled if it was.
-    if settings::collector_disabled() {
-        cfg.collector_url.clear();
-    }
     settings::save(&cfg)
 }
 
