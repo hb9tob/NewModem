@@ -1,12 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod collector_client;
+mod journal_exit;
+mod modem_journal;
 mod overlay;
 mod ptt;
 mod sdr_registry;
 mod settings;
 mod tx_encode;
 
+use modem_worker::journal::{Journal, JournalSink};
 use modem_worker::session_store;
 use modem_worker::radio::{self, RadioSessionHandle, RadioTuner, RadioUiCommand};
 use modem_worker::{rx_worker, tx_worker, EventSink};
@@ -112,6 +115,9 @@ struct SounderCapture {
 }
 
 struct AppState {
+    /// What the modem does over time, publishable (see `modem_journal`).
+    journal: Journal,
+    exit: journal_exit::ExitControl,
     session: Mutex<Option<CaptureSession>>,
     save_dir: Arc<Mutex<PathBuf>>,
     wav_sink: SharedWavSink,
@@ -425,7 +431,8 @@ fn save_settings(
             .ok()
             .map(|g| g.is_none())
             .unwrap_or(false);
-    if ptt_changed || needs_recovery {
+    // Not while leaving: the released PTT would be keyed by the re-open.
+    if (ptt_changed || needs_recovery) && !state.exit.is_quitting() {
         let status = compute_ptt_status(&state.ptt, &settings);
         let _ = app.emit("ptt_status", status);
     }
@@ -523,6 +530,7 @@ fn start_capture(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let mut guard = state.session.lock().map_err(|e| e.to_string())?;
+    state.exit.ensure_running()?;
     if guard.is_some() {
         return Err("capture already running".into());
     }
@@ -549,6 +557,7 @@ fn start_capture(
 #[tauri::command]
 fn restart_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let mut guard = state.session.lock().map_err(|e| e.to_string())?;
+    state.exit.ensure_running()?;
     let old = match guard.take() {
         Some(s) => s,
         None => {
@@ -699,7 +708,16 @@ fn build_capture_session(
         (samples, None)
     };
 
-    let worker = rx_worker::spawn(
+    let capture_stats = match &capture {
+        CaptureKind::Cpal(h) => Some(h.stats.clone()),
+        _ => None,
+    };
+    modem_journal::record_rx_source(
+        &state.journal,
+        &modem_journal::device_kind(device_name),
+        (!is_sdr_source).then_some(cfg.audio_backend.as_str()),
+    );
+    let worker = rx_worker::spawn_journalled(
         worker_samples,
         sink,
         state.save_dir.clone(),
@@ -710,6 +728,8 @@ fn build_capture_session(
         cfg.rx_allow_legacy_grid,
         cfg.rx_turbo,
         dropped_samples,
+        state.journal.clone(),
+        capture_stats,
     );
     Ok(CaptureSession {
         capture,
@@ -767,6 +787,7 @@ fn start_tune(
     atten_db: f64,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    state.exit.ensure_running()?;
     let (backend, device_id) = sdr_registry::parse_composite_name(&device_name)
         .ok_or_else(|| "Périphérique inconnu.".to_string())?;
     if backend.id() != "pluto" {
@@ -988,6 +1009,7 @@ fn start_capture_from_wav(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let mut guard = state.session.lock().map_err(|e| e.to_string())?;
+    state.exit.ensure_running()?;
     if guard.is_some() {
         return Err("capture already running".into());
     }
@@ -1079,7 +1101,8 @@ fn start_capture_from_wav(
     // can't drop samples (the pacer paces wall-clock). Pass an
     // always-zero counter; the rx_realtime event will report
     // `dropped_samples = 0` throughout.
-    let worker = rx_worker::spawn(
+    modem_journal::record_rx_source(&state.journal, "wav", None);
+    let worker = rx_worker::spawn_journalled(
         rx_chan,
         sink,
         state.save_dir.clone(),
@@ -1090,6 +1113,8 @@ fn start_capture_from_wav(
         cfg.rx_allow_legacy_grid,
         cfg.rx_turbo,
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        state.journal.clone(),
+        None,
     );
     *guard = Some(CaptureSession {
         capture: CaptureKind::WavFile {
@@ -1285,6 +1310,7 @@ fn tx_start(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let mut tx_guard = state.tx_handle.lock().map_err(|e| e.to_string())?;
+    state.exit.ensure_running()?;
     if tx_guard.is_some() {
         return Err("TX déjà en cours".into());
     }
@@ -1331,7 +1357,7 @@ fn tx_start(
     )
     .map(|p| p.to_string_lossy().into_owned())
     .unwrap_or_default();
-    let event_sink: Arc<dyn EventSink> = Arc::new(TauriEventSink(app));
+    let event_sink = tx_event_sink(app, &state.journal, &args.tx_device);
     let handle = tx_worker::spawn(
         payload_path,
         args.mode,
@@ -1346,6 +1372,7 @@ fn tx_start(
         state.ptt.clone(),
         event_sink,
         save_wav_dir,
+        state.journal.clone(),
     );
     *tx_guard = Some(handle);
     // The archive path lets the GUI persist this session's ESI high-water
@@ -1373,6 +1400,7 @@ fn tx_more(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let mut tx_guard = state.tx_handle.lock().map_err(|e| e.to_string())?;
+    state.exit.ensure_running()?;
     if tx_guard.is_some() {
         return Err("TX déjà en cours".into());
     }
@@ -1403,7 +1431,7 @@ fn tx_more(
     let preemphasis_enabled = cfg.tx_preemphasis_enabled;
     let save_wav_dir = if cfg.tx_save_wav { Some(save_dir.clone()) } else { None };
     let audio_sink = resolve_tx_sink(&args.tx_device, &cfg)?;
-    let event_sink: Arc<dyn EventSink> = Arc::new(TauriEventSink(app));
+    let event_sink = tx_event_sink(app, &state.journal, &args.tx_device);
     let handle = tx_worker::spawn_more(
         payload_path,
         args.mode,
@@ -1419,6 +1447,7 @@ fn tx_more(
         state.ptt.clone(),
         event_sink,
         save_wav_dir,
+        state.journal.clone(),
     );
     *tx_guard = Some(handle);
     Ok(())
@@ -1829,7 +1858,14 @@ fn compress_image(
     // produced the decoded pixel buffer — keeps the resident set
     // bounded to one full pixel buffer at the ravif stage instead of
     // two (decoded) + one (compressed source) + one (rgba copy).
-    let result = compress_avif(source, &opts)?;
+    let mut about = serde_json::Map::new();
+    about.insert("bytes_in".into(), source.len().into());
+    about.insert("speed".into(), opts.speed.unwrap_or(6).into());
+    about.insert("quality".into(), opts.quality.into());
+    about.insert("passthrough".into(), opts.passthrough.into());
+    let mut op = state.journal.start_op("avif", about);
+    let result = compress_avif(source, &opts, &mut op)?;
+    op.set("bytes_out", result.byte_len);
     eprintln!("[compress_image] back from compress_avif, byte_len={}", result.byte_len);
     let dir = state.save_dir.lock().map_err(|e| e.to_string())?.clone();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1850,6 +1886,7 @@ fn compress_image(
         drop(f);
         std::fs::rename(&tmp, &avif_path).map_err(|e| format!("rename: {e}"))?;
     }
+    op.stage("write");
     eprintln!(
         "[compress_image] wrote AVIF {} bytes to {}",
         result.byte_len,
@@ -1883,6 +1920,7 @@ fn compress_image(
     unsafe {
         libc::malloc_trim(0);
     }
+    op.succeed();
     eprintln!("[compress_image] returning to Tauri runtime");
     Ok(CompressResult {
         preview_path: preview_path.to_string_lossy().into_owned(),
@@ -1918,11 +1956,18 @@ fn compress_file_zstd(state: State<'_, AppState>) -> Result<CompressFileResult, 
         let slot = state.tx_source.lock().map_err(|e| e.to_string())?;
         slot.clone().ok_or_else(|| "no tx source loaded".to_string())?
     };
+    let mut about = serde_json::Map::new();
+    about.insert("bytes_in".into(), source.len().into());
+    let mut op = state.journal.start_op("zstd", about);
     let result = compress_zstd(&source)?;
+    op.set("bytes_out", result.byte_len);
+    op.stage("encode");
     let dir = state.save_dir.lock().map_err(|e| e.to_string())?.clone();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("tx_preview.zst");
     std::fs::write(&path, &result.zst_bytes).map_err(|e| format!("write: {e}"))?;
+    op.stage("write");
+    op.succeed();
     if let Ok(mut p) = state.tx_payload_path.lock() {
         *p = Some(path.clone());
     }
@@ -2092,12 +2137,17 @@ fn sounding_tx_emit(
     let sink = resolve_tx_sink(&args.tx_device, &cfg)?;
     let device = args.tx_device.clone();
     let ptt_slot = state.ptt.clone();
+    state.exit.ensure_running()?;
+    let quitting = state.exit.quitting_flag();
     // Run the playback on a dedicated thread — the PlaybackHandle wraps
     // a cpal `Stream` whose underlying object is `Box<dyn Any>` (not
     // marked Send), so we can't move it across threads after creation.
     // Instead, we build it ON the worker thread; the Arc<dyn
     // SampleSink> + the audio Vec are both Send.
     std::thread::spawn(move || {
+        if quitting.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let ptt_engaged = engage_ptt_sounder(&ptt_slot);
         if ptt_engaged {
             std::thread::sleep(std::time::Duration::from_millis(
@@ -2120,6 +2170,9 @@ fn sounding_tx_emit(
         let mut consecutive_done = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(100));
+            if quitting.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
             if handle.is_done() {
                 consecutive_done += 1;
                 if consecutive_done >= 5 {
@@ -2184,6 +2237,7 @@ fn sounding_rx_start_capture(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let mut guard = state.sounder_capture.lock().map_err(|e| e.to_string())?;
+    state.exit.ensure_running()?;
     if guard.is_some() {
         return Err("Capture sondeur déjà active".into());
     }
@@ -2415,6 +2469,15 @@ impl EventSink for TauriEventSink {
     }
 }
 
+/// Sink of a TX worker: the journal keeps the publishable part of its
+/// events, the frontend gets them unchanged.
+fn tx_event_sink(app: AppHandle, journal: &Journal, tx_device: &str) -> Arc<dyn EventSink> {
+    let mut f = serde_json::Map::new();
+    f.insert("sink".into(), modem_journal::device_kind(tx_device).into());
+    journal.record("tx_start", None, f);
+    Arc::new(JournalSink::new(Arc::new(TauriEventSink(app)), journal.clone(), None))
+}
+
 /// Install a process-wide panic hook that mirrors the panic info and a
 /// full backtrace to stderr AND to `<save_dir>/panic.log` before the
 /// abort fires. Called once at the very top of `main()`.
@@ -2439,6 +2502,7 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |info| {
         // Let the default hook print its usual one-liner to stderr first.
         prior(info);
+        modem_journal::on_panic(info);
 
         let backtrace = std::backtrace::Backtrace::force_capture();
         let ts = std::time::SystemTime::now()
@@ -2553,6 +2617,13 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    journal_exit::on_close_requested(window.app_handle(), api);
+                }
+            }
+        })
         .setup(move |app| {
             let ptt: SharedPtt = Arc::new(Mutex::new(None));
             // Best-effort PTT port open at startup. On failure we emit an
@@ -2567,7 +2638,10 @@ fn main() {
                 eprintln!("[ptt] {}", status.message);
             }
             let _ = app.handle().emit("ptt_status", status);
+            let journal = modem_journal::open(app.handle(), &startup_settings);
             app.manage(AppState {
+                journal,
+                exit: journal_exit::ExitControl::new(),
                 session: Mutex::new(None),
                 save_dir: Arc::new(Mutex::new(save_dir.clone())),
                 wav_sink: Arc::new(Mutex::new(None)),
@@ -2669,6 +2743,17 @@ fn main() {
             is_raw_recording,
             submit_capture,
             submit_sounding,
+            journal_exit::journal_exit_ack,
+            journal_exit::journal_exit_cancel,
+            journal_exit::journal_exit_send,
+            journal_exit::journal_exit_quit,
+            journal_exit::journal_current,
+            journal_exit::journal_previous,
+            journal_exit::journal_crashed,
+            journal_exit::journal_send,
+            journal_exit::journal_decline,
+            journal_exit::journal_preview,
+            journal_exit::journal_set_prompt,
             sounding_tx_render,
             sounding_tx_emit,
             sounding_rx_start_capture,
@@ -2709,6 +2794,11 @@ fn main() {
             set_monitor_output,
             set_monitor_volume,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                journal_exit::on_exit(app);
+            }
+        });
 }

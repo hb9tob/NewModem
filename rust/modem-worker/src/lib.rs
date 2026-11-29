@@ -14,6 +14,7 @@
 //! subprocess dependency for TX.
 
 pub mod event_sink;
+pub mod journal;
 pub mod ptt;
 pub mod radio;
 pub mod rx_v3_worker;
@@ -21,5 +22,5 @@ pub mod rx_worker;
 pub mod session_store;
 pub mod tx_worker;
 
-pub use event_sink::{EventSink, EventSinkExt, NoopSink, RecordingSink};
+pub use event_sink::{EventSink, EventSinkExt, NoopSink, RecordingSink, StampingSink};
 pub use radio::{RadioSessionHandle, RadioTuner, RadioUiCommand};

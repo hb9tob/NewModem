@@ -13,9 +13,15 @@ rust/modem-gui/src-tauri/secret.txt
 *.swp
 *~
 *.log
+# Journals fetched from the collector: third parties' data, never committed.
+/journals/
 .DS_Store
 Thumbs.db
 
 # Intermediate sim artifacts (reproducible)
 results/sim_*.wav
 results/ota_results.json
+
+# Acquisition campaign audio (regenerate: see docs/plan_acquisition_turbo_vs_legacy.md, steps 2-4)
+results/acq_scenarios/*.wav
+results/acq_scenarios/runs/*.jsonl
