@@ -24,7 +24,7 @@ Ce document est mis à jour **à chaque étape franchie** (la machine peut crash
 | 1 | Journal, compteur de file, sonde 1 Hz, CPU | **fait** | 2026-11-22 | 27/27 tests (dont blocage de 2 s vu pendant le blocage, écrivain bloqué sans effet) ; `cpu.rs` vérifié par `cargo check` Windows isolé, crate complète non vérifiée sous Windows (pas de mingw ici) |
 | 2 | Branchement RX turbo + legacy, étages turbo, compteurs capture | **fait** | 2026-11-22 | 63/63 tests en optimisé ; 12 rejeux, mêmes ESI et fichiers ; jeu égal avec a02ef65 sur S1 ; 54 rejeux entrelacés : ESI et duty tenus, lag non tenu en turbo sur S3 / S10 (hôte bridé) ; **remesure sur hôte sain le 2026-11-23 : critère tenu partout** ; commit 405d009 |
 | 3 | Encodage, TX, sonde du thread principal | **fait** | 2026-11-22 | worker 67/67 en optimisé, parité TX avec le CLI du 11.11, GUI réelle isolée ; commit c7d6f24 |
-| 4 | Collecteur : correctifs, puis route journal | **fait** | 2026-11-22 | route, page `/journals`, quota, doc ; 2/2 tests, 24/24 contrôles de bout en bout sur serveur local ; **reste le push + redéploiement par Olivier** |
+| 4 | Collecteur : correctifs, puis route journal | **fait** | 2026-11-22 | route, page `/journals`, quota, doc ; 2/2 tests, 24/24 contrôles de bout en bout sur serveur local ; **deployed to production on 2026-11-24** (8912e0c, see "Collector deployment") |
 | 4b | Envoi compressé (client Rust), API de liste, téléchargeur | **fait** | 2026-11-22 | gzip 7,4–8,2× ; 65/65 de bout en bout, 24/24 en non-régression, serveur local ; voir « Lot 4b » |
 | 5 | GUI : dialogue de sortie, reprise, Paramètres, i18n | **fait** | 2026-11-22 | 6/6 tests de l'automate de sortie ; 51/51 contrôles dans la vraie GUI isolée (voir « Lots 3 et 5 ») ; commit b49c1ce |
 | 6 | Script d'analyse + validation | en cours | 2026-11-22 | `study/analyze_modem_journal.py` committé, essayé sur journaux réels et entrée hostile ; a révélé la cause ⑨ (plan d'acquisition) ; AVIF vitesse 1 et 10 pendant une réception : fait, voir « Lots 3 et 5 » |
@@ -418,3 +418,24 @@ lecture TX, perte après sa fin), enregistrements malformés. Commits `bb8c444`
    du CPU turbo) ; remédiation 8 (`history` turbo jusqu'à 116 s vu en réel) ;
    validation du lot 1 sur S5, S6_trunc300, S9.
 6. Merge vers `main` et release quand le lot 6 est clos.
+
+## Collector deployment (2026-11-24, checkout moved to main 2026-11-29)
+
+Done from the Windows workstation, following `DEPLOY_JOURNALS_WINDOWS_AGENT.md`.
+
+- VPS repo `/opt/NewModem` (owned by root, so `sudo git`) moved from `main`
+  8fbfd59 to `feat/modem-journal` 8912e0c. The server's `secret.txt` was kept
+  (66 bytes, never read or regenerated).
+- Build `cargo build -p newmodem-collector --release -j 1`, rustc 1.85.1:
+  3 min 08 s, full LTO, no out-of-memory (the VPS has no swap).
+- Old binary kept: `/usr/local/bin/newmodem-collector.before-journals`.
+- Service active, `journals dir = /var/lib/newmodem-collector/journals`;
+  nginx `client_max_body_size 220m`.
+- Checks: health `ok`, `/journals` 200, `/` 200, `/api/v1/journals` JSON;
+  signed test submission → 200, then deleted (list empty, URL 404).
+- Pre-existing, not fixed: systemd reports "Missing '='" on lines 34-35 of
+  the unit file (already there on 2026-11-22).
+- 2026-11-29: VPS checkout moved to `main` 935fd5a (0.25.0). No rebuild: the
+  collector code and `Cargo.lock` are identical to 8912e0c (only
+  `setup-nginx.sh` and the deploy doc changed). The GUI secret of the 0.25.0
+  Windows build matches the server one (hash comparison).
